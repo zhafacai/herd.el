@@ -81,8 +81,8 @@ Inside `*herd-status: <service>*` (`herd-status-mode`), `s`, `k`, `r`, `e`, `d`,
 ## Development
 
 ```sh
-make check   # byte-compile with warnings as errors, then run ERT tests
 make test    # run ERT tests only
+make check   # alias for test
 make compile # byte-compile herd.el only
 make clean   # remove compiled .elc files
 ```

@@ -456,17 +456,74 @@ Return stdout on exit status 0; otherwise signal an error."
           (message "No Shepherd services found")
         (message "No Shepherd services match current filter")))))
 
+(defvar-local herd--status-process nil
+  "Active process refreshing the current `herd-status-mode' buffer.")
+
+(defun herd--status-kill-process ()
+  "Stop any in-flight refresh process in the current buffer."
+  (when (process-live-p herd--status-process)
+    (delete-process herd--status-process))
+  (setq herd--status-process nil))
+
 (defun herd--status-revert (&optional _ignore-auto _noconfirm)
-  "Refresh the current `herd-status-mode' buffer."
+  "Refresh the current `herd-status-mode' buffer with native ANSI colors."
   (let* ((svc (or herd--service
                   (user-error "No service associated with this buffer")))
-         (output (herd--run-sync (list "status" svc)
-                                 herd--socket herd--directory))
-         (inhibit-read-only t)
-         (pos (point)))
-    (erase-buffer)
-    (insert (ansi-color-filter-apply output))
-    (goto-char (min pos (point-max)))))
+         (status-buf (current-buffer))
+         (default-directory (or herd--directory (expand-file-name "~/")))
+         (cmd-args (herd--build-args herd--socket (list "status" svc)))
+         (tmp-buf (generate-new-buffer " *herd-status-tmp*"))
+         (process-connection-type t)
+         (process-environment
+          (cons "TERM=xterm-256color"
+                (seq-remove (lambda (entry)
+                              (string-prefix-p "TERM=" entry))
+                            process-environment))))
+    (herd--status-kill-process)
+    (let ((proc (condition-case err
+                    (apply #'start-file-process
+                           (format "herd-status-%s" svc)
+                           tmp-buf
+                           herd-program
+                           cmd-args)
+                  (error
+                   (when (buffer-live-p tmp-buf)
+                     (kill-buffer tmp-buf))
+                   (signal (car err) (cdr err))))))
+      (setq herd--status-process proc)
+      (set-process-coding-system proc 'utf-8-unix 'utf-8-unix)
+      (set-process-query-on-exit-flag proc nil)
+      (set-process-sentinel
+       proc
+       (lambda (p _event)
+         (when (memq (process-status p) '(exit signal))
+           (unwind-protect
+               (when (and (buffer-live-p status-buf)
+                          (eq (buffer-local-value 'herd--status-process status-buf) p))
+                 (let ((code (process-exit-status p))
+                       (raw (if (buffer-live-p tmp-buf)
+                                (with-current-buffer tmp-buf
+                                  (buffer-string))
+                              "")))
+                   (with-current-buffer status-buf
+                     (setq herd--status-process nil)
+                     (if (and (eq (process-status p) 'exit) (zerop code))
+                         (let ((inhibit-read-only t)
+                               (pos (point)))
+                           (remove-overlays (point-min) (point-max))
+                           (erase-buffer)
+                           (insert (replace-regexp-in-string "\r" "" raw))
+                           (let ((ansi-color-apply-face-function
+                                  #'ansi-color-apply-overlay-face))
+                             (ansi-color-apply-on-region (point-min) (point-max)))
+                           (goto-char (min pos (point-max))))
+                       (message "herd status %s failed (exit %d): %s"
+                                svc code
+                                (string-trim
+                                 (ansi-color-filter-apply
+                                  (replace-regexp-in-string "\r" "" raw))))))))
+             (when (buffer-live-p tmp-buf)
+               (kill-buffer tmp-buf)))))))))
 
 ;;;; Interactive commands
 
@@ -664,7 +721,9 @@ Return stdout on exit status 0; otherwise signal an error."
   "Major mode for inspecting a single GNU Shepherd service.
 
 \\{herd-status-mode-map}"
-  (setq-local revert-buffer-function #'herd--status-revert))
+  (setq-local revert-buffer-function #'herd--status-revert)
+  (add-hook 'kill-buffer-hook #'hook--status-kill-process nil t))
+
 
 ;;;; Entry point
 
