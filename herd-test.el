@@ -104,6 +104,11 @@ Stopped timers:
   (let ((raw "? mbsync-gmail\n  Custom actions: trigger, reload\n  Log file: /tmp/a.log\n"))
     (should (equal (herd-parse-custom-actions raw) '("trigger" "reload")))))
 
+(ert-deftest herd-test-parse-custom-actions-singular ()
+  "Parse singular `Custom action:' line emitted by GNU Shepherd."
+  (let ((raw "  Timed service.\n  Custom action: trigger\n  Will be respawned.\n"))
+    (should (equal (herd-parse-custom-actions raw) '("trigger")))))
+
 (ert-deftest herd-test-parse-custom-actions-multiline ()
   "Parse indented multiline custom actions."
   (let ((raw "\
@@ -208,6 +213,81 @@ Stopped timers:
                1)))
     (let ((err (should-error (herd--run-sync '("status" "nope")) :type 'error)))
       (should (string-match-p "could not be found" (error-message-string err))))))
+
+(ert-deftest herd-test-default-log-file ()
+  "Resolve fallback log paths for user, XDG, system, and overridden setups."
+  (let ((herd-default-log-file nil)
+        (process-environment (cl-remove-if
+                              (lambda (e) (string-prefix-p "XDG_STATE_HOME=" e))
+                              process-environment)))
+    (should (equal (herd--default-log-file nil "/home/u/")
+                   (expand-file-name "~/.local/state/shepherd/shepherd.log")))
+    (should (equal (herd--default-log-file "/var/run/shepherd/socket" "/home/u/")
+                   "/var/log/shepherd.log"))
+    (should (equal (herd--default-log-file nil "/sudo::/")
+                   "/var/log/shepherd.log"))
+    (let ((process-environment (cons "XDG_STATE_HOME=/tmp/state"
+                                     process-environment)))
+      (should (equal (herd--default-log-file nil "/home/u/")
+                     "/tmp/state/shepherd/shepherd.log")))
+    (let ((herd-default-log-file "/custom/shepherd.log"))
+      (should (equal (herd--default-log-file nil "/home/u/")
+                     "/custom/shepherd.log")))))
+
+(ert-deftest herd-test-parse-recent-runs-and-timer-running-p ()
+  "Parse `Recent runs:' and detect running vs idle timed services."
+  (let ((idle "\
+● Status of update-system:
+  Timed service.
+  Awaiting next timer alarm; service active since 12:02:45 (7 hours ago).
+  It is enabled.
+
+Recent runs:
+  2026-12-28 12:05:04 Process exited successfully after 5 seconds.
+  2026-12-28 16:12:10 Process exited successfully after 3 seconds.
+
+Recent messages (use '-n' to view more or less):
+  2026-12-28 16:12:10 checking for file conflicts...
+")
+        (running "\
+● Status of update-system:
+  Timed service.
+  Running since 18:50:01.
+"))
+    (should (equal (herd-parse-recent-runs idle)
+                   '("2026-12-28 12:05:04 Process exited successfully after 5 seconds."
+                     "2026-12-28 16:12:10 Process exited successfully after 3 seconds.")))
+    (should-not (herd-timer-running-p idle))
+    (should (herd-timer-running-p running))
+    (should-not (herd-timer-running-p "  Timed service.\n  It is stopped.\n"))))
+
+(ert-deftest herd-test-status-mode-kill-buffer-hook ()
+  "Register `herd--status-kill-process' on `kill-buffer-hook'."
+  (with-temp-buffer
+    (herd-status-mode)
+    (should (memq #'herd--status-kill-process kill-buffer-hook))
+    (should-not (memq #'hook--status-kill-process kill-buffer-hook))))
+
+(ert-deftest herd-test-view-log-fallback ()
+  "Fall back to `herd-default-log-file' when status reports no log file."
+  (let* ((tmp-log (make-temp-file "herd-test-log-"))
+         (herd-default-log-file tmp-log)
+         (opened nil))
+    (unwind-protect
+        (cl-letf (((symbol-function 'herd--run-sync)
+                   (lambda (&rest _args) "  Timed service.\n  It is enabled.\n"))
+                  ((symbol-function 'find-file-other-window)
+                   (lambda (path)
+                     (setq opened path)
+                     (find-file-noselect path))))
+          (with-temp-buffer
+            (herd-status-mode)
+            (setq herd--service "update-system")
+            (herd-view-log "update-system")
+            (should (equal opened tmp-log))))
+      (when-let* ((buf (get-file-buffer tmp-log)))
+        (kill-buffer buf))
+      (ignore-errors (delete-file tmp-log)))))
 
 (provide 'herd-test)
 ;;; herd-test.el ends here

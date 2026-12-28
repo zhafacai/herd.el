@@ -59,6 +59,27 @@ When nil, omit `--socket' so `herd' uses its own default socket (typically
   :type 'boolean
   :group 'herd)
 
+(defcustom herd-timer-poll-interval 2
+  "Seconds between status polls while a triggered timer is finishing.
+When nil, do not poll after triggering a timer."
+  :type '(choice (const :tag "Disable polling" nil)
+                 (number :tag "Seconds"))
+  :group 'herd)
+
+(defcustom herd-timer-poll-max-attempts 60
+  "Maximum number of poll attempts while waiting for a timer to finish."
+  :type 'integer
+  :group 'herd)
+
+(defcustom herd-default-log-file nil
+  "Fallback log file path when `herd status' reports no per-service log file.
+When nil, use `$XDG_STATE_HOME/shepherd/shepherd.log' (defaulting to
+`~/.local/state/shepherd/shepherd.log') for local user instances, and
+`/var/log/shepherd.log' for remote or `/var/run/' system instances."
+  :type '(choice (const :tag "Auto-detect" nil)
+                 (file :tag "Log file path"))
+  :group 'herd)
+
 (defcustom herd-confirm-root-actions t
   "When non-nil, ask for confirmation before stopping or restarting `root'."
   :type 'boolean
@@ -189,7 +210,7 @@ Each plist has keys `:name', `:marker', `:type', `:state', and `:section'."
     (dolist (line lines)
       (cond
        ((string-match
-         "\\`\\([[:space:]]*\\)Custom actions:[[:space:]]*\\(.*\\)\\'"
+         "\\`\\([[:space:]]*\\)Custom actions?:[[:space:]]*\\(.*\\)\\'"
          line)
         (setq base-indent (length (match-string 1 line)))
         (let ((rest (string-trim (match-string 2 line))))
@@ -218,6 +239,42 @@ Each plist has keys `:name', `:marker', `:type', `:state', and `:section'."
      ((string-match "logs to[[:space:]]+\\([^[:space:]]+\\)" clean)
       (string-trim-right (match-string 1 clean) "\\."))
      (t nil))))
+
+(defun herd--default-log-file (socket directory)
+  "Return the fallback Shepherd log file path for SOCKET and DIRECTORY."
+  (cond
+   (herd-default-log-file herd-default-log-file)
+   ((or (and directory (file-remote-p directory))
+        (and socket (string-prefix-p "/var/run/" socket)))
+    "/var/log/shepherd.log")
+   (t
+    (expand-file-name "shepherd/shepherd.log"
+                      (or (getenv "XDG_STATE_HOME")
+                          "~/.local/state")))))
+
+(defun herd-parse-recent-runs (output)
+  "Extract lines under the `Recent runs:' section of `herd status' OUTPUT."
+  (let ((lines (split-string (ansi-color-filter-apply output) "\r?\n" nil))
+        (in-runs nil)
+        runs)
+    (dolist (line lines)
+      (cond
+       ((string-match-p "\\`Recent runs:[[:space:]]*\\'" line)
+        (setq in-runs t))
+       (in-runs
+        (if (string-match-p "\\`[[:space:]]+[^[:space:]]" line)
+            (push (string-trim line) runs)
+          (setq in-runs nil)))))
+    (nreverse runs)))
+
+(defun herd-timer-running-p (output)
+  "Return non-nil if `herd status' OUTPUT indicates a timer is running now."
+  (let ((clean (ansi-color-filter-apply output)))
+    (and (string-match-p "Timed service\\." clean)
+         (not (string-match-p "Awaiting next timer alarm" clean))
+         (string-match-p
+          "\\(?:Running\\|Executing\\|Currently running\\|Process .+ running\\)"
+          clean))))
 
 (defun herd--matches-filter-p (service &optional type-filter regexp)
   "Return non-nil if SERVICE plist matches TYPE-FILTER and REGEXP."
@@ -370,7 +427,16 @@ Return stdout on exit status 0; otherwise signal an error."
                               (buffer-live-p origin-buf))
                      (with-current-buffer origin-buf
                        (when (derived-mode-p 'herd-list-mode 'herd-status-mode)
-                         (revert-buffer nil t)))))
+                         (let ((baseline
+                                (and (string= action "trigger")
+                                     (derived-mode-p 'herd-status-mode)
+                                     (herd-parse-recent-runs
+                                      (buffer-substring-no-properties
+                                       (point-min) (point-max))))))
+                           (when (and (string= action "trigger")
+                                      herd-timer-poll-interval)
+                             (herd--begin-timer-poll service baseline))
+                           (revert-buffer nil t))))))
                (when (buffer-live-p out-buf)
                  (display-buffer out-buf))
                (message "herd %s %s failed (exit %d)"
@@ -459,11 +525,126 @@ Return stdout on exit status 0; otherwise signal an error."
 (defvar-local herd--status-process nil
   "Active process refreshing the current `herd-status-mode' buffer.")
 
+(defvar-local herd--poll-timer nil
+  "Active timer polling a running Shepherd timed service.")
+
+(defvar-local herd--poll-service nil
+  "Service name currently being polled for completion.")
+
+(defvar-local herd--poll-baseline nil
+  "Baseline `Recent runs:' lines captured before a triggered timer completes.")
+
+(defvar-local herd--poll-attempts 0
+  "Number of poll ticks already executed for `herd--poll-service'.")
+
+(defun herd--cancel-poll-timer ()
+  "Cancel any active timer-completion poll in the current buffer."
+  (when (timerp herd--poll-timer)
+    (cancel-timer herd--poll-timer))
+  (setq herd--poll-timer nil
+        herd--poll-service nil
+        herd--poll-baseline nil
+        herd--poll-attempts 0))
+
+(defun herd--poll-tick (buf)
+  "Perform one timer-completion poll tick for buffer BUF."
+  (when (buffer-live-p buf)
+    (with-current-buffer buf
+      (setq herd--poll-timer nil)
+      (cond
+       ((not herd--poll-service) nil)
+       ((derived-mode-p 'herd-status-mode)
+        (revert-buffer nil t))
+       ((derived-mode-p 'herd-list-mode)
+        (let* ((svc herd--poll-service)
+               (default-directory (or herd--directory (expand-file-name "~/")))
+               (cmd-args (herd--build-args herd--socket (list "status" svc)))
+               (tmp-buf (generate-new-buffer " *herd-poll-tmp*")))
+          (let ((proc (condition-case nil
+                          (apply #'start-file-process
+                                 (format "herd-poll-%s" svc)
+                                 tmp-buf herd-program cmd-args)
+                        (error
+                         (when (buffer-live-p tmp-buf)
+                           (kill-buffer tmp-buf))
+                         nil))))
+            (if (not proc)
+                (herd--cancel-poll-timer)
+              (set-process-query-on-exit-flag proc nil)
+              (set-process-sentinel
+               proc
+               (lambda (p _event)
+                 (when (memq (process-status p) '(exit signal))
+                   (unwind-protect
+                       (when (buffer-live-p buf)
+                         (let ((raw (if (buffer-live-p tmp-buf)
+                                        (with-current-buffer tmp-buf
+                                          (buffer-string))
+                                      "")))
+                           (with-current-buffer buf
+                             (when (and herd--poll-service
+                                        (string= herd--poll-service svc))
+                               (if (and (eq (process-status p) 'exit)
+                                        (zerop (process-exit-status p)))
+                                   (herd--handle-poll-output svc raw t)
+                                 (herd--cancel-poll-timer))))))
+                     (when (buffer-live-p tmp-buf)
+                       (kill-buffer tmp-buf))))))))))))))
+
+(defun herd--schedule-poll ()
+  "Schedule the next poll tick in the current buffer if allowed."
+  (when (timerp herd--poll-timer)
+    (cancel-timer herd--poll-timer)
+    (setq herd--poll-timer nil))
+  (when (and herd-timer-poll-interval
+             herd--poll-service
+             (< herd--poll-attempts herd-timer-poll-max-attempts))
+    (setq herd--poll-attempts (1+ herd--poll-attempts))
+    (setq herd--poll-timer
+          (run-at-time herd-timer-poll-interval nil
+                       #'herd--poll-tick (current-buffer)))))
+
+(defun herd--begin-timer-poll (service &optional baseline)
+  "Begin polling SERVICE for timer completion in the current buffer.
+BASELINE is the list of `Recent runs:' lines recorded prior to the run."
+  (herd--cancel-poll-timer)
+  (when herd-timer-poll-interval
+    (setq herd--poll-service service
+          herd--poll-baseline baseline
+          herd--poll-attempts 0)
+    (herd--schedule-poll)))
+
+(defun herd--handle-poll-output (service raw &optional revert-list)
+  "Evaluate `herd status' RAW output for polled timer SERVICE.
+When REVERT-LIST is non-nil, revert the current `herd-list-mode' buffer
+once the timer run finishes."
+  (let* ((clean (ansi-color-filter-apply (replace-regexp-in-string "\r" "" raw)))
+         (running (herd-timer-running-p clean))
+         (runs (herd-parse-recent-runs clean))
+         (runs-changed (and herd--poll-baseline
+                            (not (equal runs herd--poll-baseline))))
+         (grace-expired (>= herd--poll-attempts 3)))
+    (cond
+     ((and running (< herd--poll-attempts herd-timer-poll-max-attempts))
+      (herd--schedule-poll))
+     ((and (not running) (or runs-changed grace-expired))
+      (herd--cancel-poll-timer)
+      (when (and revert-list (derived-mode-p 'herd-list-mode))
+        (revert-buffer nil t))
+      (message "herd timer %s finished" service))
+     ((< herd--poll-attempts herd-timer-poll-max-attempts)
+      (unless herd--poll-baseline
+        (setq herd--poll-baseline runs))
+      (herd--schedule-poll))
+     (t
+      (herd--cancel-poll-timer)))))
+
 (defun herd--status-kill-process ()
-  "Stop any in-flight refresh process in the current buffer."
+  "Stop any in-flight refresh process and poll timer in the current buffer."
   (when (process-live-p herd--status-process)
     (delete-process herd--status-process))
-  (setq herd--status-process nil))
+  (setq herd--status-process nil)
+  (herd--cancel-poll-timer))
 
 (defun herd--status-revert (&optional _ignore-auto _noconfirm)
   "Refresh the current `herd-status-mode' buffer with native ANSI colors."
@@ -479,7 +660,9 @@ Return stdout on exit status 0; otherwise signal an error."
                 (seq-remove (lambda (entry)
                               (string-prefix-p "TERM=" entry))
                             process-environment))))
-    (herd--status-kill-process)
+    (when (process-live-p herd--status-process)
+      (delete-process herd--status-process))
+    (setq herd--status-process nil)
     (let ((proc (condition-case err
                     (apply #'start-file-process
                            (format "herd-status-%s" svc)
@@ -516,7 +699,15 @@ Return stdout on exit status 0; otherwise signal an error."
                            (let ((ansi-color-apply-face-function
                                   #'ansi-color-apply-overlay-face))
                              (ansi-color-apply-on-region (point-min) (point-max)))
-                           (goto-char (min pos (point-max))))
+                           (goto-char (min pos (point-max)))
+                           (cond
+                            (herd--poll-service
+                             (herd--handle-poll-output svc raw))
+                            ((and herd-timer-poll-interval
+                                  (herd-timer-running-p raw))
+                             (herd--begin-timer-poll
+                              svc (herd-parse-recent-runs raw)))))
+                       (herd--cancel-poll-timer)
                        (message "herd status %s failed (exit %d): %s"
                                 svc code
                                 (string-trim
@@ -587,7 +778,8 @@ Return stdout on exit status 0; otherwise signal an error."
         (dir herd--directory)
         (buf (get-buffer-create (format "*herd-status: %s*" service))))
     (with-current-buffer buf
-      (herd-status-mode)
+      (unless (derived-mode-p 'herd-status-mode)
+        (herd-status-mode))
       (setq herd--service service
             herd--socket socket
             herd--directory dir)
@@ -609,24 +801,27 @@ Return stdout on exit status 0; otherwise signal an error."
     (pop-to-buffer buf)))
 
 (defun herd-view-log (service)
-  "Open the log file reported by `herd status' for SERVICE."
+  "Open the log file reported by `herd status' for SERVICE.
+If no per-service log file is reported, fall back to Shepherd's main log
+file (see `herd-default-log-file')."
   (interactive (list (herd--current-service)))
   (let* ((dir herd--directory)
          (status (herd--run-sync (list "status" service) herd--socket dir))
-         (log-file (herd-parse-log-file status)))
-    (unless log-file
-      (user-error "No log file reported for `%s'" service))
-    (let* ((remote (and dir (file-remote-p dir)))
-           (target (if (and remote (not (file-remote-p log-file)))
-                       (concat remote log-file)
-                     log-file)))
-      (unless (file-readable-p target)
-        (user-error "Log file is not readable: %s" target))
-      (let ((buf (find-file-other-window target)))
-        (with-current-buffer buf
-          (read-only-mode 1)
-          (auto-revert-tail-mode 1)
-          (goto-char (point-max)))))))
+         (reported (herd-parse-log-file status))
+         (log-file (or reported (herd--default-log-file herd--socket dir)))
+         (remote (and dir (file-remote-p dir)))
+         (target (if (and remote (not (file-remote-p log-file)))
+                     (concat remote log-file)
+                   log-file)))
+    (unless reported
+      (message "No per-service log file for `%s'; opening %s" service target))
+    (unless (file-readable-p target)
+      (user-error "Log file is not readable: %s" target))
+    (let ((buf (find-file-other-window target)))
+      (with-current-buffer buf
+        (read-only-mode 1)
+        (auto-revert-tail-mode 1)
+        (goto-char (point-max))))))
 
 (defun herd-filter (regexp)
   "Filter displayed services by REGEXP (empty string clears the filter)."
@@ -715,6 +910,7 @@ Return stdout on exit status 0; otherwise signal an error."
         herd--filter-regexp nil
         herd--all-services nil)
   (add-hook 'tabulated-list-revert-hook #'herd--refresh nil t)
+  (add-hook 'kill-buffer-hook #'herd--cancel-poll-timer nil t)
   (tabulated-list-init-header))
 
 (define-derived-mode herd-status-mode special-mode "Herd-Status"
@@ -722,7 +918,7 @@ Return stdout on exit status 0; otherwise signal an error."
 
 \\{herd-status-mode-map}"
   (setq-local revert-buffer-function #'herd--status-revert)
-  (add-hook 'kill-buffer-hook #'hook--status-kill-process nil t))
+  (add-hook 'kill-buffer-hook #'herd--status-kill-process nil t))
 
 
 ;;;; Entry point
