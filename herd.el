@@ -71,6 +71,13 @@ When nil, do not poll after triggering a timer."
   :type 'integer
   :group 'herd)
 
+(defcustom herd-timer-alarm-count 3
+  "Number of upcoming timer alarms shown under each timer in `herd-list-mode'.
+When nil or 0, do not display upcoming timer alarms in the list buffer."
+  :type '(choice (const :tag "Hide" nil)
+                 (integer :tag "Count"))
+  :group 'herd)
+
 (defcustom herd-default-log-file nil
   "Fallback log file path when `herd status' reports no per-service log file.
 When nil, use `$XDG_STATE_HOME/shepherd/shepherd.log' (defaulting to
@@ -128,6 +135,11 @@ When nil, use `$XDG_STATE_HOME/shepherd/shepherd.log' (defaulting to
 (defface herd-section
   '((t :inherit shadow))
   "Face for raw Shepherd section names."
+  :group 'herd)
+
+(defface herd-timer-alarm
+  '((t :inherit shadow))
+  "Face for upcoming timer alarm tree connectors and relative times."
   :group 'herd)
 
 (defvar-local herd--socket nil
@@ -266,6 +278,21 @@ Each plist has keys `:name', `:marker', `:type', `:state', and `:section'."
             (push (string-trim line) runs)
           (setq in-runs nil)))))
     (nreverse runs)))
+
+(defun herd-parse-upcoming-alarms (output)
+  "Extract lines under `Upcoming timer alarms:' in `herd status' OUTPUT."
+  (let ((lines (split-string (ansi-color-filter-apply output) "\r?\n" nil))
+        (in-alarms nil)
+        alarms)
+    (dolist (line lines)
+      (cond
+       ((string-match-p "\\`Upcoming timer alarms:[[:space:]]*\\'" line)
+        (setq in-alarms t))
+       (in-alarms
+        (if (string-match-p "\\`[[:space:]]+[^[:space:]]" line)
+            (push (string-trim line) alarms)
+          (setq in-alarms nil)))))
+    (nreverse alarms)))
 
 (defun herd-timer-running-p (output)
   "Return non-nil if `herd status' OUTPUT indicates a timer is running now."
@@ -503,7 +530,149 @@ Return stdout on exit status 0; otherwise signal an error."
                    herd--all-services)))
     (setq tabulated-list-entries (mapcar #'herd--format-entry filtered))
     (herd--update-mode-line)
-    (tabulated-list-print t)))
+    (tabulated-list-print t)
+    (herd--apply-alarm-overlays)))
+
+(defvar-local herd--timer-alarms nil
+  "Hash table mapping timer service names to lists of upcoming alarm strings.")
+
+(defvar-local herd--alarm-processes nil
+  "Active processes fetching upcoming alarms in `herd-list-mode'.")
+
+(defun herd--format-alarm-line (prefix alarm)
+  "Format a single ALARM line with tree PREFIX."
+  (let* ((tree (propertize (concat "    " prefix " ") 'face 'herd-timer-alarm))
+         (body (if (string-match "\\`\\(.+?\\)[[:space:]]+\\(([^)]+)\\)\\'" alarm)
+                   (concat (propertize (match-string 1 alarm)
+                                       'face 'herd-type-timer)
+                           " "
+                           (propertize (match-string 2 alarm)
+                                       'face 'herd-timer-alarm))
+                 (propertize alarm 'face 'herd-type-timer))))
+    (concat "\n" tree body)))
+
+(defun herd--format-timer-alarms (alarms)
+  "Format ALARMS list as a tree `after-string' for a timer row."
+  (let* ((limit (if (and (integerp herd-timer-alarm-count)
+                         (> herd-timer-alarm-count 0))
+                    herd-timer-alarm-count
+                  0))
+         (shown (seq-take alarms limit))
+         (count (length shown))
+         (idx 0)
+         parts)
+    (dolist (alarm shown)
+      (setq idx (1+ idx))
+      (push (herd--format-alarm-line
+             (if (= idx count) "└─" "├─")
+             alarm)
+            parts))
+    (apply #'concat (nreverse parts))))
+
+(defun herd--clear-alarm-overlays ()
+  "Remove all upcoming timer alarm overlays in the current buffer."
+  (remove-overlays (point-min) (point-max) 'herd-timer-alarm t))
+
+(defun herd--apply-alarm-overlays ()
+  "Apply cached upcoming timer alarm overlays to visible rows."
+  (herd--clear-alarm-overlays)
+  (when (and (hash-table-p herd--timer-alarms)
+             (integerp herd-timer-alarm-count)
+             (> herd-timer-alarm-count 0))
+    (save-excursion
+      (goto-char (point-min))
+      (while (not (eobp))
+        (let* ((id (tabulated-list-get-id))
+               (alarms (and id (gethash id herd--timer-alarms))))
+          (when alarms
+            (let* ((eol (line-end-position))
+                   (ov (make-overlay eol eol)))
+              (overlay-put ov 'herd-timer-alarm t)
+              (overlay-put ov 'after-string
+                           (herd--format-timer-alarms alarms)))))
+        (forward-line 1)))))
+
+(defun herd--kill-alarm-processes ()
+  "Stop all in-flight timer alarm fetch processes in the current buffer."
+  (dolist (proc herd--alarm-processes)
+    (when (process-live-p proc)
+      (delete-process proc)))
+  (setq herd--alarm-processes nil))
+
+(defun herd--fetch-timer-alarms ()
+  "Asynchronously fetch upcoming alarms for active timers in the list buffer."
+  (herd--kill-alarm-processes)
+  (if (not (and (integerp herd-timer-alarm-count)
+                (> herd-timer-alarm-count 0)))
+      (progn
+        (when (hash-table-p herd--timer-alarms)
+          (clrhash herd--timer-alarms))
+        (herd--clear-alarm-overlays))
+    (unless (hash-table-p herd--timer-alarms)
+      (setq herd--timer-alarms (make-hash-table :test #'equal)))
+    (let ((buf (current-buffer))
+          (default-directory (or herd--directory (expand-file-name "~/")))
+          (active-timers (seq-filter
+                          (lambda (svc)
+                            (and (string= (plist-get svc :type) "timer")
+                                 (not (string= (plist-get svc :state) "stopped"))))
+                          herd--all-services)))
+      ;; Drop stale entries for services no longer active timers.
+      (let ((keep (mapcar (lambda (s) (plist-get s :name)) active-timers)))
+        (maphash (lambda (k _v)
+                   (unless (member k keep)
+                     (remhash k herd--timer-alarms)))
+                 herd--timer-alarms))
+      (dolist (svc active-timers)
+        (let* ((name (plist-get svc :name))
+               (cmd-args (herd--build-args herd--socket (list "status" name)))
+               (tmp-buf (generate-new-buffer " *herd-alarm-tmp*")))
+          (let ((proc (condition-case nil
+                          (apply #'start-file-process
+                                 (format "herd-alarm-%s" name)
+                                 tmp-buf herd-program cmd-args)
+                        (error
+                         (when (buffer-live-p tmp-buf)
+                           (kill-buffer tmp-buf))
+                         nil))))
+            (when proc
+              (push proc herd--alarm-processes)
+              (set-process-query-on-exit-flag proc nil)
+              (set-process-sentinel
+               proc
+               (lambda (p _event)
+                 (when (memq (process-status p) '(exit signal))
+                   (unwind-protect
+                       (when (buffer-live-p buf)
+                         (let ((raw (if (buffer-live-p tmp-buf)
+                                        (with-current-buffer tmp-buf
+                                          (buffer-string))
+                                      "")))
+                           (with-current-buffer buf
+                             (when (memq p herd--alarm-processes)
+                               (setq herd--alarm-processes
+                                     (delq p herd--alarm-processes))
+                               (when (and (eq (process-status p) 'exit)
+                                          (zerop (process-exit-status p))
+                                          (hash-table-p herd--timer-alarms))
+                                 (let ((alarms (herd-parse-upcoming-alarms raw)))
+                                   (if alarms
+                                       (puthash name alarms herd--timer-alarms)
+                                     (remhash name herd--timer-alarms))
+                                   (herd--apply-alarm-overlays)))))))
+                     (when (buffer-live-p tmp-buf)
+                       (kill-buffer tmp-buf)))))))))))))
+
+(defun herd--list-revert (&optional ignore-auto noconfirm)
+  "Refresh `herd-list-mode' entries and asynchronously load timer alarms."
+  (tabulated-list-revert ignore-auto noconfirm)
+  (herd--apply-alarm-overlays)
+  (herd--fetch-timer-alarms))
+
+(defun herd--list-cleanup ()
+  "Cancel background timers and alarm fetch processes in `herd-list-mode'."
+  (herd--cancel-poll-timer)
+  (herd--kill-alarm-processes))
 
 (defun herd--refresh ()
   "Fetch current Shepherd services and populate `tabulated-list-entries'."
@@ -908,9 +1077,12 @@ file (see `herd-default-log-file')."
   (setq tabulated-list-sort-key nil)
   (setq herd--filter-type "all"
         herd--filter-regexp nil
-        herd--all-services nil)
+        herd--all-services nil
+        herd--timer-alarms (make-hash-table :test #'equal)
+        herd--alarm-processes nil)
   (add-hook 'tabulated-list-revert-hook #'herd--refresh nil t)
-  (add-hook 'kill-buffer-hook #'herd--cancel-poll-timer nil t)
+  (setq-local revert-buffer-function #'herd--list-revert)
+  (add-hook 'kill-buffer-hook #'herd--list-cleanup nil t)
   (tabulated-list-init-header))
 
 (define-derived-mode herd-status-mode special-mode "Herd-Status"

@@ -289,5 +289,53 @@ Recent messages (use '-n' to view more or less):
         (kill-buffer buf))
       (ignore-errors (delete-file tmp-log)))))
 
+(ert-deftest herd-test-parse-upcoming-alarms-and-format ()
+  "Parse `Upcoming timer alarms:' and format tree lines respecting limit."
+  (let ((raw "\
+● Status of update-system:
+  Timed service.
+  Awaiting next timer alarm; service active since 19:05:58 (41 seconds ago).
+
+Upcoming timer alarms:
+  Tue Dec 29 12:05:00 2026 (in 17 hours)
+  Wed Dec 30 12:05:00 2026 (in 41 hours)
+  Thu Dec 31 12:05:00 2026 (in 3 days)
+  Fri Jan  1 12:05:00 2027 (in 4 days)
+"))
+    (let ((alarms (herd-parse-upcoming-alarms raw)))
+      (should (= (length alarms) 4))
+      (should (equal (car alarms) "Tue Dec 29 12:05:00 2026 (in 17 hours)"))
+      (let ((herd-timer-alarm-count 3))
+        (let ((formatted (herd--format-timer-alarms alarms)))
+          (should (equal formatted
+                         "\n    ├─ Tue Dec 29 12:05:00 2026 (in 17 hours)\n    ├─ Wed Dec 30 12:05:00 2026 (in 41 hours)\n    └─ Thu Dec 31 12:05:00 2026 (in 3 days)"))))
+      (let ((herd-timer-alarm-count nil))
+        (should (equal (herd--format-timer-alarms alarms) ""))))))
+
+(ert-deftest herd-test-apply-alarm-overlays ()
+  "Attach `after-string' overlays to timer rows in `herd-list-mode'."
+  (with-temp-buffer
+    (herd-list-mode)
+    (let ((herd-timer-alarm-count 2))
+      (setq herd--all-services
+            '((:name "root" :marker "+" :type "service"
+                     :state "started" :section "Started")
+              (:name "update-system" :marker "+" :type "timer"
+                     :state "started" :section "Running timers")))
+      (puthash "update-system"
+               '("Tue Dec 29 12:05:00 2026 (in 17 hours)"
+                 "Wed Dec 30 12:05:00 2026 (in 41 hours)")
+               herd--timer-alarms)
+      (herd--apply-filters)
+      (let ((ovs (seq-filter (lambda (ov) (overlay-get ov 'herd-timer-alarm))
+                             (overlays-in (point-min) (point-max)))))
+        (should (= (length ovs) 1))
+        (should (string-match-p "└─ Wed Dec 30"
+                                (overlay-get (car ovs) 'after-string))))
+      (let ((herd-timer-alarm-count nil))
+        (herd--apply-alarm-overlays)
+        (should (null (seq-filter (lambda (ov) (overlay-get ov 'herd-timer-alarm))
+                                  (overlays-in (point-min) (point-max)))))))))
+
 (provide 'herd-test)
 ;;; herd-test.el ends here
