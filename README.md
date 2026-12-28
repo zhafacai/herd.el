@@ -4,6 +4,8 @@ A lightweight, zero-dependency Emacs interface for viewing and managing
 [GNU Shepherd](https://www.gnu.org/software/shepherd/) services via the `herd`
 CLI.
 
+![herd.el](./images/screenshot.png)
+
 ## Features
 
 - Distinguishes **service**, **timer**, **one-shot**, and **transient** entries
