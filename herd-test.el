@@ -337,5 +337,31 @@ Upcoming timer alarms:
         (should (null (seq-filter (lambda (ov) (overlay-get ov 'herd-timer-alarm))
                                   (overlays-in (point-min) (point-max)))))))))
 
+(ert-deftest herd-test-list-mode-logical-line-move ()
+  "Move across logical entry rows instead of timer alarm overlays."
+  (with-temp-buffer
+    (herd-list-mode)
+    (should-not line-move-visual)
+    (let ((herd-timer-alarm-count 2))
+      (setq herd--all-services
+            '((:name "root" :marker "+" :type "service"
+                     :state "started" :section "Started")
+              (:name "update-system" :marker "+" :type "timer"
+                     :state "started" :section "Running timers")
+              (:name "z-service" :marker "+" :type "service"
+                     :state "started" :section "Started")))
+      (puthash "update-system"
+               '("Tue Dec 29 12:05:00 2026 (in 17 hours)"
+                 "Wed Dec 30 12:05:00 2026 (in 41 hours)")
+               herd--timer-alarms)
+      (herd--apply-filters)
+      (goto-char (point-min))
+      (forward-line 1)
+      (should (equal (tabulated-list-get-id) "update-system"))
+      (line-move 1)
+      (should (equal (tabulated-list-get-id) "z-service"))
+      (line-move -1)
+      (should (equal (tabulated-list-get-id) "update-system")))))
+
 (provide 'herd-test)
 ;;; herd-test.el ends here

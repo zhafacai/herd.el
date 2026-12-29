@@ -1081,6 +1081,7 @@ file (see `herd-default-log-file')."
         herd--timer-alarms (make-hash-table :test #'equal)
         herd--alarm-processes nil)
   (add-hook 'tabulated-list-revert-hook #'herd--refresh nil t)
+  (setq-local line-move-visual nil)
   (setq-local revert-buffer-function #'herd--list-revert)
   (add-hook 'kill-buffer-hook #'herd--list-cleanup nil t)
   (tabulated-list-init-header))
